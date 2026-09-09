@@ -83,16 +83,16 @@ func (w *WhatsmeowAdapter) Initialize(callbacks EngineEventCallbacks) error {
 		return err
 	}
 
-	// Initialize SQL store - newer API requires context
+	// Initialize SQL store
 	wLog := waLog.Stdout("whatsmeow", "warn", true)
-	container, err := sqlstore.New(w.ctx, "sqlite3", fmt.Sprintf("file:%s?_foreign_keys=on", dbPath), wLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", fmt.Sprintf("file:%s?_foreign_keys=on", dbPath), wLog)
 	if err != nil {
 		w.setStatus(StatusFailed)
 		w.fireError(fmt.Sprintf("Failed to create store: %v", err))
 		return err
 	}
 
-	device, err := container.GetFirstDevice(w.ctx)
+	device, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		w.setStatus(StatusFailed)
 		w.fireError(fmt.Sprintf("Failed to get device: %v", err))
@@ -107,7 +107,24 @@ func (w *WhatsmeowAdapter) Initialize(callbacks EngineEventCallbacks) error {
 
 	// Configure
 	client.EnableAutoReconnect = true
-	client.AutoReconnectErrors = 10
+	if !w.config.SyncFullHistory {
+		client.ManualHistorySyncDownload = true
+	}
+
+	if w.config.ProxyURL != "" {
+		if err := client.SetProxyAddress(w.config.ProxyURL); err != nil {
+			w.log.Warn().Err(err).Str("proxy", w.config.ProxyURL).Msg("Failed to set proxy address")
+		}
+	}
+
+	client.AutoReconnectHook = func(err error) bool {
+		w.log.Warn().Err(err).Int("attempt", client.AutoReconnectErrors).Msg("Auto-reconnecting to WhatsApp...")
+		return true
+	}
+
+	if device.ID != nil {
+		client.InitialAutoReconnect = true
+	}
 
 	// Register event handlers
 	client.AddEventHandler(w.handleEvent)
@@ -138,6 +155,14 @@ func (w *WhatsmeowAdapter) handleEvent(evt interface{}) {
 		w.handlePairSuccess(e)
 	case *events.Disconnected:
 		w.handleDisconnected()
+	case *events.LoggedOut:
+		w.handleLoggedOut(e)
+	case *events.StreamReplaced:
+		w.handleStreamReplaced(e)
+	case *events.TemporaryBan:
+		w.handleTemporaryBan(e)
+	case *events.ConnectFailure:
+		w.handleConnectFailure(e)
 	case *events.Message:
 		w.handleMessage(e)
 	case *events.Receipt:
@@ -221,16 +246,68 @@ func (w *WhatsmeowAdapter) handleDisconnected() {
 		if cb != nil {
 			cb("intentional disconnect")
 		}
+		if onState := w.getOnStateChanged(); onState != nil {
+			onState(StatusDisconnected)
+		}
 		return
 	}
+	// Unintentional disconnect: whatsmeow autoReconnect is running in the background
+	w.setStatusUnsafe(StatusConnecting)
+	cb := w.callbacks.OnDisconnected
+	w.mu.Unlock()
+
+	w.log.Warn().Msg("Disconnected from WhatsApp, auto-reconnecting in background...")
+	if cb != nil {
+		cb("connection lost")
+	}
+	if onState := w.getOnStateChanged(); onState != nil {
+		onState(StatusConnecting)
+	}
+}
+
+func (w *WhatsmeowAdapter) handleLoggedOut(e *events.LoggedOut) {
+	w.mu.Lock()
+	w.intentionalClose = true
+	w.phoneNumber = nil
+	w.pushName = nil
+	w.qrCode = nil
 	w.setStatusUnsafe(StatusDisconnected)
 	cb := w.callbacks.OnDisconnected
 	w.mu.Unlock()
 
-	w.log.Warn().Msg("Disconnected from WhatsApp")
+	reasonStr := fmt.Sprintf("logged out: %s", e.Reason.String())
+	w.log.Warn().Str("reason", e.Reason.String()).Msg("Session logged out from WhatsApp")
 	if cb != nil {
-		cb("connection lost")
+		cb(reasonStr)
 	}
+	if onState := w.getOnStateChanged(); onState != nil {
+		onState(StatusDisconnected)
+	}
+}
+
+func (w *WhatsmeowAdapter) handleStreamReplaced(e *events.StreamReplaced) {
+	w.mu.Lock()
+	w.intentionalClose = true
+	w.setStatusUnsafe(StatusDisconnected)
+	cb := w.callbacks.OnDisconnected
+	w.mu.Unlock()
+
+	w.log.Warn().Msg("Session stream replaced by another client connection")
+	if cb != nil {
+		cb("stream replaced")
+	}
+	if onState := w.getOnStateChanged(); onState != nil {
+		onState(StatusDisconnected)
+	}
+}
+
+func (w *WhatsmeowAdapter) handleTemporaryBan(e *events.TemporaryBan) {
+	w.log.Warn().Int("code", int(e.Code)).Dur("expire", e.Expire).Msg("Temporary ban received from WhatsApp")
+	w.fireError(fmt.Sprintf("Temporary ban from WhatsApp (code %d, expires in %v)", e.Code, e.Expire))
+}
+
+func (w *WhatsmeowAdapter) handleConnectFailure(e *events.ConnectFailure) {
+	w.log.Warn().Int("reason", int(e.Reason)).Str("message", e.Message).Msg("WhatsApp connect failure")
 }
 
 func (w *WhatsmeowAdapter) handleMessage(e *events.Message) {
@@ -419,10 +496,15 @@ func (w *WhatsmeowAdapter) Logout() error {
 	w.mu.Unlock()
 
 	if w.client != nil {
-		if err := w.client.Logout(w.ctx); err != nil {
+		if err := w.client.Logout(context.Background()); err != nil {
 			w.log.Warn().Err(err).Msg("Logout failed")
 		}
 		w.client.Disconnect()
+	}
+	if w.sqlStore != nil {
+		if err := w.sqlStore.Close(); err != nil {
+			w.log.Warn().Err(err).Msg("Failed to close sqlstore on logout")
+		}
 	}
 	w.setStatus(StatusDisconnected)
 	return nil
@@ -438,6 +520,11 @@ func (w *WhatsmeowAdapter) Destroy() error {
 	}
 	if w.client != nil {
 		w.client.Disconnect()
+	}
+	if w.sqlStore != nil {
+		if err := w.sqlStore.Close(); err != nil {
+			w.log.Warn().Err(err).Msg("Failed to close sqlstore on destroy")
+		}
 	}
 	w.setStatus(StatusDisconnected)
 	return nil

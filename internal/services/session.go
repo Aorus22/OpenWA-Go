@@ -3,8 +3,7 @@ package services
 import (
 	"encoding/json"
 	"fmt"
-	"math"
-	"math/rand"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,7 +21,6 @@ type SessionService struct {
 
 	mu                    sync.RWMutex
 	engines               map[string]engine.IWhatsAppEngine
-	reconnectStates       map[string]*reconnectState
 	stoppingSessions      map[string]bool
 	initializingSessions  map[string]bool
 	sessionErrors         map[string]string
@@ -37,12 +35,6 @@ func (s *SessionService) SetWebhookService(ws *WebhookService) {
 
 func (s *SessionService) SetMessageService(ms *MessageService) {
 	s.messageService = ms
-}
-
-type reconnectState struct {
-	attempts    int
-	maxAttempts int
-	baseDelay   time.Duration
 }
 
 // EngineFactory creates engine instances.
@@ -66,14 +58,13 @@ func (f *EngineFactory) Create(sessionID, proxyURL, proxyType string) engine.IWh
 
 func NewSessionService(db *gorm.DB, cfg *config.Config, factory *EngineFactory) *SessionService {
 	return &SessionService{
-		db:               db,
-		config:           cfg,
-		factory:          factory,
-		engines:          make(map[string]engine.IWhatsAppEngine),
-		reconnectStates:  make(map[string]*reconnectState),
-		stoppingSessions: make(map[string]bool),
+		db:                   db,
+		config:               cfg,
+		factory:              factory,
+		engines:              make(map[string]engine.IWhatsAppEngine),
+		stoppingSessions:     make(map[string]bool),
 		initializingSessions: make(map[string]bool),
-		sessionErrors:    make(map[string]string),
+		sessionErrors:        make(map[string]string),
 	}
 }
 
@@ -189,15 +180,6 @@ func (s *SessionService) Start(id string) (*models.Session, error) {
 		s.mu.Unlock()
 	}()
 
-	// Setup reconnect config
-	reconnectCfg := parseReconnectConfig(session.Config)
-	s.mu.Lock()
-	s.reconnectStates[id] = &reconnectState{
-		maxAttempts: reconnectCfg.maxAttempts,
-		baseDelay:   reconnectCfg.baseDelay,
-	}
-	s.mu.Unlock()
-
 	// Determine proxy
 	proxyURL := ""
 	proxyType := ""
@@ -228,7 +210,6 @@ func (s *SessionService) Stop(id string) (*models.Session, error) {
 
 	s.mu.Lock()
 	s.stoppingSessions[id] = true
-	s.cancelReconnectLocked(id)
 	eng := s.engines[id]
 	s.mu.Unlock()
 
@@ -251,7 +232,6 @@ func (s *SessionService) Delete(id string) error {
 
 	s.mu.Lock()
 	s.stoppingSessions[id] = true
-	s.cancelReconnectLocked(id)
 	eng := s.engines[id]
 	s.mu.Unlock()
 
@@ -292,9 +272,6 @@ func (s *SessionService) initializeEngine(id string, session *models.Session, en
 		},
 		OnReady: func(phone, pushName string) {
 			s.mu.Lock()
-			if state := s.reconnectStates[id]; state != nil {
-				state.attempts = 0
-			}
 			delete(s.sessionErrors, id)
 			s.mu.Unlock()
 
@@ -353,13 +330,27 @@ func (s *SessionService) initializeEngine(id string, session *models.Session, en
 			// Handle reaction
 		},
 		OnDisconnected: func(reason string) {
-			s.updateStatus(id, models.SessionStatusDisconnected)
-			s.scheduleReconnect(id, session)
+			if reason == "intentional disconnect" {
+				s.updateStatus(id, models.SessionStatusDisconnected)
+			} else if strings.HasPrefix(reason, "logged out") {
+				s.updateStatus(id, models.SessionStatusDisconnected)
+				s.db.Model(&models.Session{}).Where("id = ?", id).Updates(map[string]interface{}{
+					"status":    models.SessionStatusDisconnected,
+					"phone":     nil,
+					"push_name": nil,
+				})
+			} else if reason == "stream replaced" {
+				s.updateStatus(id, models.SessionStatusDisconnected)
+			} else {
+				// Temporary connection lost - whatsmeow is auto-reconnecting in background
+				s.updateStatus(id, models.SessionStatusConnecting)
+			}
 		},
 		OnStateChanged: func(state engine.EngineStatus) {
 			statusMap := map[engine.EngineStatus]models.SessionStatus{
 				engine.StatusDisconnected:   models.SessionStatusDisconnected,
 				engine.StatusInitializing:   models.SessionStatusInitializing,
+				engine.StatusConnecting:     models.SessionStatusConnecting,
 				engine.StatusQRReady:        models.SessionStatusQRReady,
 				engine.StatusAuthenticating: models.SessionStatusAuthenticating,
 				engine.StatusReady:          models.SessionStatusReady,
@@ -372,7 +363,6 @@ func (s *SessionService) initializeEngine(id string, session *models.Session, en
 		OnError: func(reason string) {
 			s.mu.Lock()
 			s.sessionErrors[id] = reason
-			s.cancelReconnectLocked(id)
 			s.mu.Unlock()
 			s.updateStatus(id, models.SessionStatusFailed)
 		},
@@ -383,109 +373,6 @@ func (s *SessionService) initializeEngine(id string, session *models.Session, en
 
 func (s *SessionService) updateStatus(id string, status models.SessionStatus) {
 	s.db.Model(&models.Session{}).Where("id = ?", id).Update("status", status)
-}
-
-func (s *SessionService) scheduleReconnect(id string, session *models.Session) {
-	s.mu.Lock()
-	state, exists := s.reconnectStates[id]
-	if !exists {
-		s.mu.Unlock()
-		return
-	}
-
-	if state.attempts >= state.maxAttempts {
-		s.mu.Unlock()
-		s.sessionErrors[id] = fmt.Sprintf("Reconnection failed after %d attempts — restart the session.", state.attempts)
-		s.updateStatus(id, models.SessionStatusFailed)
-		return
-	}
-
-	delay := time.Duration(float64(state.baseDelay) * math.Pow(2, float64(state.attempts)))
-	jitter := time.Duration(rand.Intn(1000)) * time.Millisecond
-	delay = delay + jitter
-	if delay > 5*time.Minute {
-		delay = 5 * time.Minute
-	}
-	state.attempts++
-	s.mu.Unlock()
-
-	time.AfterFunc(delay, func() {
-		s.mu.Lock()
-		if s.stoppingSessions[id] {
-			s.mu.Unlock()
-			return
-		}
-		s.mu.Unlock()
-
-		// Teardown old engine
-		s.mu.Lock()
-		oldEng := s.engines[id]
-		s.mu.Unlock()
-		if oldEng != nil {
-			_ = oldEng.Destroy()
-		}
-		s.mu.Lock()
-		delete(s.engines, id)
-		s.mu.Unlock()
-
-		// Reinitialize
-		proxyURL := ""
-		proxyType := ""
-		if session.ProxyURL != nil {
-			proxyURL = *session.ProxyURL
-		}
-		if session.ProxyType != nil {
-			proxyType = *session.ProxyType
-		}
-		eng := s.factory.Create(session.Name, proxyURL, proxyType)
-		if err := s.initializeEngine(id, session, eng); err != nil {
-			s.scheduleReconnect(id, session)
-		}
-	})
-}
-
-func (s *SessionService) cancelReconnectLocked(id string) {
-	delete(s.reconnectStates, id)
-}
-
-// reconnectConfig holds parsed reconnect settings.
-type reconnectConfig struct {
-	maxAttempts int
-	baseDelay   time.Duration
-}
-
-func parseReconnectConfig(configStr *string) reconnectConfig {
-	cfg := reconnectConfig{
-		maxAttempts: 5,
-		baseDelay:   5 * time.Second,
-	}
-	if configStr == nil || *configStr == "" {
-		return cfg
-	}
-
-	var data map[string]interface{}
-	if err := json.Unmarshal([]byte(*configStr), &data); err != nil {
-		return cfg
-	}
-
-	if v, ok := data["maxReconnectAttempts"].(float64); ok {
-		cfg.maxAttempts = clampInt(int(v), 0, 20)
-	}
-	if v, ok := data["reconnectBaseDelay"].(float64); ok {
-		cfg.baseDelay = time.Duration(clampInt(int(v), 1000, 300000)) * time.Millisecond
-	}
-
-	return cfg
-}
-
-func clampInt(v, min, max int) int {
-	if v < min {
-		return min
-	}
-	if v > max {
-		return max
-	}
-	return v
 }
 
 func deliveryStatusToMessageStatus(ds engine.DeliveryStatus) models.MessageStatus {

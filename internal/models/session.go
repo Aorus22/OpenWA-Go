@@ -13,6 +13,7 @@ const (
 	SessionStatusCreated        SessionStatus = "created"
 	SessionStatusDisconnected   SessionStatus = "disconnected"
 	SessionStatusInitializing   SessionStatus = "initializing"
+	SessionStatusConnecting     SessionStatus = "connecting"
 	SessionStatusQRReady        SessionStatus = "qr_ready"
 	SessionStatusAuthenticating SessionStatus = "authenticating"
 	SessionStatusReady          SessionStatus = "ready"

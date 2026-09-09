@@ -8,6 +8,7 @@ type EngineStatus string
 const (
 	StatusDisconnected   EngineStatus = "disconnected"
 	StatusInitializing   EngineStatus = "initializing"
+	StatusConnecting     EngineStatus = "connecting"
 	StatusQRReady        EngineStatus = "qr_ready"
 	StatusAuthenticating EngineStatus = "authenticating"
 	StatusReady          EngineStatus = "ready"
