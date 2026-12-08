@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -100,6 +101,16 @@ func (w *WhatsmeowAdapter) Initialize(callbacks EngineEventCallbacks) error {
 	}
 
 	w.sqlStore = container
+
+	// Fetch latest WhatsApp Web version to avoid 405 client-outdated errors
+	verCtx, verCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if latestVer, verErr := whatsmeow.GetLatestVersion(verCtx, nil); verErr != nil {
+		w.log.Warn().Err(verErr).Msg("Failed to fetch latest WhatsApp Web version, using bundled")
+	} else {
+		waStore.SetWAVersion(*latestVer)
+		w.log.Info().Str("version", latestVer.String()).Msg("Using WhatsApp Web version")
+	}
+	verCancel()
 
 	// Create client
 	client := whatsmeow.NewClient(device, wLog)
@@ -1192,7 +1203,7 @@ func (w *WhatsmeowAdapter) BlockContact(contactID string) error {
 		return err
 	}
 
-	_, err = client.UpdateBlocklist(w.ctx, jid, events.BlocklistChangeActionBlock)
+	_, err = client.UpdateBlocklist(w.ctx, jid, events.BlocklistChangeActionBlock, "")
 	return err
 }
 
@@ -1207,7 +1218,7 @@ func (w *WhatsmeowAdapter) UnblockContact(contactID string) error {
 		return err
 	}
 
-	_, err = client.UpdateBlocklist(w.ctx, jid, events.BlocklistChangeActionUnblock)
+	_, err = client.UpdateBlocklist(w.ctx, jid, events.BlocklistChangeActionUnblock, "")
 	return err
 }
 
